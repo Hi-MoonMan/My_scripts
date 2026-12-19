@@ -1,40 +1,88 @@
-// 拼多多打卡 - Loon / QX 兼容版
-// 原作者：TG@ZenMoFiShi
-
-const IS_LOON = typeof $loon !== "undefined";
-const IS_QX = typeof $task !== "undefined" && !IS_LOON;
-
-// ===== 兼容层 =====
-const Store = {
-    read: k => IS_QX ? $prefs.valueForKey(k) : $persistentStore.read(k),
-    write: (v, k) => IS_QX ? $prefs.setValueForKey(v, k) : $persistentStore.write(v, k)
-};
-function rawNotify(title, sub, body) {
-    if (IS_QX) $notify(title, sub, body);
-    else $notification.post(title, sub, body);
-}
-function rawFetch(opts) {
-    if (IS_QX) return $task.fetch(opts).then(r => ({ statusCode: r.statusCode, body: r.body }));
-    return new Promise((resolve, reject) => {
-        const o = { url: opts.url, headers: opts.headers, body: opts.body, timeout: 20 };
-        $httpClient.post(o, (err, resp, data) => {
-            if (err) return reject(new Error(String(err)));
-            resolve({ statusCode: resp && (resp.status || resp.statusCode), body: data || "" });
-        });
-    });
-}
-// 获取CK开关（Loon 通过 argument 传入 "true"/"false"）
-function captureEnabled() {
-    if (typeof $argument === "undefined" || $argument === null) return true;
-    const a = String($argument).trim().toLowerCase();
-    return !(a === "false" || a === "0" || a === "off" || a === "{capture_ck}" && false);
-}
+/*
+@Name：拼多多打卡（自动获取 CK - Loon/QX 通用版）
+@Author：TG@ZenMoFiShi (Loon适配修改)
+@Version：1.0.1
+*/
 
 const PDD_NAME = "拼多多打卡";
 const PDD_STATE_KEY = "pdd_qx_state_v1";
 const PDD_API_BASE = "https://m.pinduoduo.net/proxy/api/api";
-const PDD_DEFAULT_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Model/iPhone15,3 phh_ios_version/8.35.0 phh_ios_build/202612071710 pversion/0";
+const PDD_DEFAULT_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Model/iPhone15,3 phh_ios_version/8.35.0 phh_ios_build/202612071710 pversion/0";
 const PDD_PAGE_URL = "https://m.pinduoduo.net/tandy_vase.html?__rp_name=xbrand_points_landing&_pdd_fs=1&_pdd_tc=ffffff&_pdd_sbs=1&access_from=home&anchor_module=point_sign_module";
+
+// ===== 跨平台兼容层 (Loon / Surge / QX) =====
+const isLoonOrSurge = typeof $httpClient !== "undefined";
+
+function pddReadStore(key) {
+    if (typeof $persistentStore !== "undefined") return $persistentStore.read(key);
+    if (typeof $prefs !== "undefined") return $prefs.valueForKey(key);
+    return "";
+}
+
+function pddWriteStore(val, key) {
+    if (typeof $persistentStore !== "undefined") return $persistentStore.write(String(val), key);
+    if (typeof $prefs !== "undefined") return $prefs.setValueForKey(String(val), key);
+    return false;
+}
+
+function pddNotify(title, body) {
+    if (typeof $notification !== "undefined") {
+        $notification.post(PDD_NAME, title || "", body || "");
+    } else if (typeof $notify !== "undefined") {
+        $notify(PDD_NAME, title || "", body || "");
+    }
+}
+
+function pddHttpPost(opts) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new Error("请求超时"));
+        }, 20000);
+
+        if (isLoonOrSurge) {
+            $httpClient.post(opts, (err, resp, data) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (err) {
+                    reject(new Error(pddError(err)));
+                    return;
+                }
+                const body = data || "";
+                let json = null;
+                try { json = JSON.parse(body); } catch (e) { json = null; }
+                resolve({
+                    status: resp ? (resp.status || resp.statusCode) : 0,
+                    json: json,
+                    body: body
+                });
+            });
+        } else {
+            $task.fetch(opts).then(res => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                const body = (res && res.body) || "";
+                let json = null;
+                try { json = JSON.parse(body); } catch (e) { json = null; }
+                resolve({
+                    status: res && res.statusCode,
+                    json: json,
+                    body: body
+                });
+            }, err => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error(pddError(err)));
+            });
+        }
+    });
+}
+// ============================================
 
 function pddHeader(headers, name) {
     const keys = Object.keys(headers || {});
@@ -44,17 +92,32 @@ function pddHeader(headers, name) {
     }
     return "";
 }
+
 function pddLoad() {
     try {
-        const obj = JSON.parse(Store.read(PDD_STATE_KEY) || "{}");
+        const raw = pddReadStore(PDD_STATE_KEY);
+        const obj = JSON.parse(raw || "{}");
         return obj && typeof obj === "object" ? obj : {};
-    } catch (e) { return {}; }
+    } catch (e) {
+        return {};
+    }
 }
-function pddSave(state) { Store.write(JSON.stringify(state), PDD_STATE_KEY); }
-function pddNotify(title, body) { rawNotify(PDD_NAME, title, body || ""); }
-function pddLog(text) { console.log("[拼多多打卡] " + text); }
-function pddError(err) { return (err && (err.message || err.error)) || String(err || "未知错误"); }
-function pddSleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function pddSave(state) {
+    pddWriteStore(JSON.stringify(state), PDD_STATE_KEY);
+}
+
+function pddLog(text) {
+    console.log("[拼多多打卡] " + text);
+}
+
+function pddError(err) {
+    return (err && (err.message || err.error)) || String(err || "未知错误");
+}
+
+function pddSleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 function pddParseCookie(str) {
     const map = {};
@@ -67,19 +130,28 @@ function pddParseCookie(str) {
     });
     return map;
 }
+
 function pddCookieLine(map) {
     return Object.keys(map || {}).filter(k => map[k] !== undefined && map[k] !== "").map(k => k + "=" + map[k]).join("; ");
 }
+
 function pddMergeCookies(dst, src) {
     let changed = false;
     Object.keys(src || {}).forEach(key => {
         const val = String(src[key] === undefined ? "" : src[key]);
         if (!val) return;
-        if (String(dst[key] === undefined ? "" : dst[key]) !== val) { dst[key] = val; changed = true; }
+        if (String(dst[key] === undefined ? "" : dst[key]) !== val) {
+            dst[key] = val;
+            changed = true;
+        }
     });
     return changed;
 }
-function pddNum(val, fallback) { const n = Number(val); return isFinite(n) ? n : fallback; }
+
+function pddNum(val, fallback) {
+    const n = Number(val);
+    return isFinite(n) ? n : fallback;
+}
 
 function pddCaptureRequest(req) {
     const url = String((req && req.url) || "");
@@ -112,26 +184,44 @@ function pddCaptureRequest(req) {
 
     const uidMatch = url.match(/[?&]pdduid=(\d+)/);
     const uidCandidate = (uidMatch && uidMatch[1] !== "0" ? uidMatch[1] : "") || (web.pdd_user_id && web.pdd_user_id !== "0" ? web.pdd_user_id : "");
-    if (uidCandidate && uidCandidate !== "0" && uidCandidate !== st.uid) { st.uid = uidCandidate; dirty = true; }
-    if (web.pdd_user_uin && web.pdd_user_uin !== st.uin) { st.uin = web.pdd_user_uin; dirty = true; }
+    if (uidCandidate && uidCandidate !== "0" && uidCandidate !== st.uid) {
+        st.uid = uidCandidate;
+        dirty = true;
+    }
+    if (web.pdd_user_uin && web.pdd_user_uin !== st.uin) {
+        st.uin = web.pdd_user_uin;
+        dirty = true;
+    }
 
     const anti = pddHeader(headers, "anti-token").trim();
-    if (anti && anti.length >= 20 && anti !== st.antiToken) { st.antiToken = anti; dirty = true; }
+    if (anti && anti.length >= 20 && anti !== st.antiToken) {
+        st.antiToken = anti;
+        dirty = true;
+    }
 
     const ua = pddHeader(headers, "user-agent").trim();
-    if (ua && !isApiHost && /iPhone|iPad|Android/i.test(ua) && ua !== st.ua) { st.ua = ua; dirty = true; }
+    if (ua && !isApiHost && /iPhone|iPad|Android/i.test(ua) && ua !== st.ua) {
+        st.ua = ua;
+        dirty = true;
+    }
 
     const referer = pddHeader(headers, "referer").trim();
-    if (referer && /xbrand_points_landing|tandy_vase/i.test(referer) && referer !== st.pageUrl) { st.pageUrl = referer; dirty = true; }
+    if (referer && /xbrand_points_landing|tandy_vase/i.test(referer) && referer !== st.pageUrl) {
+        st.pageUrl = referer;
+        dirty = true;
+    }
 
     const tokenChanged = !!(st.token && st.token !== oldToken);
     if (dirty) {
         st.updatedAt = Date.now();
         pddSave(st);
         if (tokenChanged) {
-            pddLog("CK 已" + (oldToken ? "更新" : "获取") + "，anti-token=" + (st.antiToken ? "有" : "无"));
-            pddNotify(oldToken ? "CK 已更新" : "CK 获取成功",
-                oldToken ? "已捕获新的登录凭证" : "登录凭证已保存，请在插件页关闭「获取CK开关」");
+            pddLog("CK 已" + (oldToken ? "更新" : "获取") + "，Cookie 项数=" + Object.keys(st.cookies || {}).length + "，anti-token=" + (st.antiToken ? "有" : "无"));
+            if (!oldToken) {
+                pddNotify("CK 获取成功", "登录凭证已保存，建议在插件中关闭「获取Cookie开关」");
+            } else {
+                pddNotify("CK 已更新", "已捕获新的登录凭证，可关闭「获取Cookie开关」");
+            }
         }
     }
 }
@@ -157,28 +247,13 @@ function pddPost(st, path, payload) {
         "p-mode": "1"
     };
     if (st.antiToken) headers["anti-token"] = st.antiToken;
-    const opts = { url: url, method: "POST", headers: headers, body: JSON.stringify(payload || {}) };
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        const timer = setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            reject(new Error("请求超时"));
-        }, 20000);
-        rawFetch(opts).then(res => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            let json = null;
-            try { json = JSON.parse((res && res.body) || ""); } catch (e) { json = null; }
-            resolve({ status: res && res.statusCode, json: json, body: (res && res.body) || "" });
-        }, err => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            reject(new Error(pddError(err)));
-        });
-    });
+    const opts = {
+        url: url,
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify(payload || {})
+    };
+    return pddHttpPost(opts);
 }
 
 function pddRespCode(json) {
@@ -187,14 +262,17 @@ function pddRespCode(json) {
     if (json.errorCode !== undefined && json.errorCode !== null) return pddNum(json.errorCode, null);
     return null;
 }
+
 function pddRespMsg(json) {
     if (!json || typeof json !== "object") return "";
     return String(json.error_msg || json.errorMsg || json.message || json.toast || "");
 }
+
 function pddIsAuthFail(json) {
     const code = pddRespCode(json);
     return code === 40001 || code === 40003 || code === 43058;
 }
+
 function pddIsRisk(json) {
     const code = pddRespCode(json);
     const msg = pddRespMsg(json);
@@ -231,7 +309,15 @@ function pddAnalyzeIndex(json) {
     const days = daysRaw !== undefined && daysRaw !== null && daysRaw !== "" && isFinite(Number(daysRaw)) ? Number(daysRaw) : null;
     const pointRaw = root.point !== undefined ? root.point : root.userPoint;
     const point = pointRaw !== undefined && pointRaw !== null && pointRaw !== "" && isFinite(Number(pointRaw)) ? Number(pointRaw) : null;
-    return { state, status, btn, isDraw, days, point, hasSignModule: !!(root.signIn || root.sign_in) };
+    return {
+        state: state,
+        status: status,
+        btn: btn,
+        isDraw: isDraw,
+        days: days,
+        point: point,
+        hasSignModule: !!(root.signIn || root.sign_in)
+    };
 }
 
 function pddSummary(info) {
@@ -241,19 +327,14 @@ function pddSummary(info) {
     return parts.join("\n");
 }
 
-function pddToday() {
-    const d = new Date();
-    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-}
-
 async function pddCron() {
     const st = pddLoad();
     if (!st.token && !st.uid) {
-        pddNotify("未获取到 CK", "请先打开「获取CK开关」，再打开拼多多 → 百亿补贴会员页（打卡页）一次");
+        pddNotify("未获取到 CK", "请先打开插件的「获取Cookie开关」，进入拼多多 → 百亿补贴会员页（打卡页）一次");
         return;
     }
     if (!st.token || !st.uid) {
-        pddNotify("CK 不完整", "缺少 " + (!st.token ? "PDDAccessToken" : "pdd_user_id") + "，请打开获取CK开关后进入拼多多百亿补贴会员页一次");
+        pddNotify("CK 不完整", "缺少 " + (!st.token ? "PDDAccessToken" : "pdd_user_id") + "，请打开拼多多百亿补贴会员页一次");
         return;
     }
     pddLog("开始：uid=" + st.uid + "，token 长度=" + st.token.length);
@@ -268,7 +349,7 @@ async function pddCron() {
     pddLog("index HTTP=" + indexRes.status + " body=" + String(indexRes.body || "").slice(0, 200));
 
     if (pddIsAuthFail(indexRes.json)) {
-        pddNotify("拼多多 CK 已失效", "请打开「获取CK开关」，再进入拼多多百亿补贴会员打卡页一次");
+        pddNotify("拼多多 CK 已失效", "请打开「获取Cookie开关」后进入百亿补贴会员打卡页一次");
         return;
     }
     if (!indexRes.json || indexRes.json.success === false) {
@@ -279,21 +360,27 @@ async function pddCron() {
     }
 
     const before = pddAnalyzeIndex(indexRes.json);
-    pddLog("状态=" + before.state + "，btn=" + before.btn + "，status=" + before.status + "，积分=" + before.point + "，连续=" + before.days);
+    pddLog("状态=" + before.state + "，btn=" + before.btn + "，今日status=" + before.status + "，积分=" + before.point + "，连续=" + before.days);
 
     if (before.state === "signed") {
         pddNotify("今日已打卡", pddSummary(before) || "明日可继续打卡");
-        st.lastRunDate = pddToday(); st.lastResult = "signed"; pddSave(st);
+        st.lastRunDate = pddToday();
+        st.lastResult = "signed";
+        pddSave(st);
         return;
     }
     if (before.state === "draw") {
         pddNotify("今日为打卡抽奖日", "已跳过，不自动抽奖" + (pddSummary(before) ? "\n" + pddSummary(before) : ""));
-        st.lastRunDate = pddToday(); st.lastResult = "draw"; pddSave(st);
+        st.lastRunDate = pddToday();
+        st.lastResult = "draw";
+        pddSave(st);
         return;
     }
     if (before.state !== "can") {
         pddNotify("今日暂不可打卡", (before.hasSignModule ? "未找到可打卡状态" : "页面未返回打卡模块") + (pddSummary(before) ? "\n" + pddSummary(before) : ""));
-        st.lastRunDate = pddToday(); st.lastResult = "unknown"; pddSave(st);
+        st.lastRunDate = pddToday();
+        st.lastResult = "unknown";
+        pddSave(st);
         return;
     }
 
@@ -307,7 +394,7 @@ async function pddCron() {
     pddLog("manual_sign HTTP=" + signRes.status + " body=" + String(signRes.body || "").slice(0, 200));
 
     if (pddIsAuthFail(signRes.json)) {
-        pddNotify("拼多多 CK 已失效", "请打开「获取CK开关」，再进入拼多多百亿补贴会员打卡页一次");
+        pddNotify("拼多多 CK 已失效", "请打开「获取Cookie开关」后进入百亿补贴会员打卡页一次");
         return;
     }
     if (!signRes.json || signRes.json.success === false) {
@@ -329,7 +416,9 @@ async function pddCron() {
     try {
         const again = await pddPost(st, "/brand-burberry/bybt_point/index", { access_from: "home", isPostRisk: true });
         if (again.json && again.json.success !== false && !pddIsAuthFail(again.json)) after = pddAnalyzeIndex(again.json);
-    } catch (e) { pddLog("复查失败：" + pddError(e)); }
+    } catch (e) {
+        pddLog("复查失败：" + pddError(e));
+    }
 
     const lines = [];
     if (toast) lines.push(toast);
@@ -341,15 +430,21 @@ async function pddCron() {
     if (after.days !== null && after.days !== undefined) lines.push("连续打卡：" + after.days + " 天");
     pddNotify("拼多多打卡成功", lines.join("\n") || "打卡完成");
 
-    st.lastRunDate = pddToday(); st.lastResult = "signed"; pddSave(st);
+    st.lastRunDate = pddToday();
+    st.lastResult = "signed";
+    pddSave(st);
 }
 
-// ===== 入口 =====
+function pddToday() {
+    const d = new Date();
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
 const pddIsRequest = typeof $request !== "undefined" && $request !== null;
 
 if (pddIsRequest) {
     try {
-        if (captureEnabled()) pddCaptureRequest($request);
+        pddCaptureRequest($request);
     } catch (e) {
         pddLog("hook 异常：" + pddError(e));
     }
@@ -358,5 +453,7 @@ if (pddIsRequest) {
     pddCron().catch(e => {
         pddLog("cron 异常：" + pddError(e));
         pddNotify("打卡异常", pddError(e));
-    }).then(() => { $done({}); });
-}a
+    }).then(() => {
+        if (typeof $done === "function") $done({});
+    });
+}
