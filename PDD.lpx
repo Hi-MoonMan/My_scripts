@@ -1,6 +1,6 @@
 #!name=拼多多打卡 · Loon版
 #!desc=百亿补贴会员打卡。首次使用或登录失效时，将 capture 输入设为 true 获取登录信息，成功后改回 false。
-#!author=个人
+#!author=自用
 #!input = capture
 
 [Script]
