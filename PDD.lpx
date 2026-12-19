@@ -1,0 +1,20 @@
+#!name = 拼多多打卡
+#!desc = 自动获取CK并每日打卡。抓到CK后请关闭「获取CK」开关，避免每次打开拼多多重复触发。
+#!author = TG@ZenMoFiShi（Loon适配）
+#!icon = https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Pinduoduo.png
+#!date = 2026-12-19
+#!system = ios
+
+[Argument]
+capture_ck = switch,true,tag=获取CK开关,desc=打开后访问拼多多会自动抓取CK；抓取成功后请关闭
+enable_cron = switch,true,tag=定时打卡开关,desc=关闭后不再每日自动打卡
+cron_exp = input,"18 8 * * *",tag=打卡时间(cron),desc=5位cron表达式，默认每天08:18
+
+[Script]
+http-request ^https:\/\/m\.pinduoduo\.net\/ script-path=https://raw.githubusercontent.com/Hi-MoonMan/My_scripts/refs/heads/main/PDD.js, requires-body=false, timeout=10, tag=拼多多获取CK-m, enable={capture_ck}, argument=[{capture_ck}]
+http-request ^https:\/\/api\.pinduoduo\.com\/api\/ script-path=https://raw.githubusercontent.com/Hi-MoonMan/My_scripts/refs/heads/main/PDD.js, requires-body=false, timeout=10, tag=拼多多获取CK-api, enable={capture_ck}, argument=[{capture_ck}]
+http-request ^https:\/\/mobile\.yangkeduo\.com\/ script-path=https://raw.githubusercontent.com/Hi-MoonMan/My_scripts/refs/heads/main/PDD.js, requires-body=false, timeout=10, tag=拼多多获取CK-yk, enable={capture_ck}, argument=[{capture_ck}]
+cron {cron_exp} script-path=https://raw.githubusercontent.com/Hi-MoonMan/My_scripts/refs/heads/main/PDD.js, timeout=60, tag=拼多多打卡, enable={enable_cron}
+
+[MITM]
+hostname = m.pinduoduo.net, api.pinduoduo.com, mobile.yangkeduo.com
