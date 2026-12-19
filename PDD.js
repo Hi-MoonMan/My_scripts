@@ -1,226 +1,364 @@
-// 拼多多百亿补贴会员打卡 · Loon 1.4.0
-// 原作者：TG@ZenMoFiShi / Patato-H
-// 仅用于本人账号。不要分享 Cookie、Token 或完整请求日志。
+// 拼多多百亿补贴会员打卡 · Loon
+// 仅用于本人账号。登录信息保存在 Loon 本地存储。
+// 首次获取登录信息时，将插件输入 capture 设置为 true，获取成功后改回 false。
 
-const KEY = "pdd_checkin_v1";
-const HOST = "https://m.pinduoduo.net";
-const BASE = HOST + "/proxy/api/api/brand-burberry/bybt_point/";
-const PAGE = HOST + "/tandy_vase.html?__rp_name=xbrand_points_landing&access_from=home&anchor_module=point_sign_module";
-const HINT = "请开启插件的 capture 开关，打开百亿补贴会员打卡页；保存成功后关闭开关。";
+const key = "pdd_checkin_v1";
+const host = "https://m.pinduoduo.net";
+const base = host + "/proxy/api/api/brand-burberry/bybt_point/";
+const defaultPage =
+  host +
+  "/tandy_vase.html?__rp_name=xbrand_points_landing&access_from=home&anchor_module=point_sign_module";
+
+let phase = "读取登录状态";
 
 function log(text) {
-  console.log("[拼多多打卡 · Loon] " + text);
+  console.log("[拼多多打卡·Loon] " + text);
 }
 
-function notify(text) {
-  log(text);
+function notify(status, detail) {
+  const content = [status, detail].filter(Boolean).join("\n");
+  log(content);
   try {
-    $notification.post("拼多多打卡", "", text);
-  } catch (_) {
-    // 通知不可用时仍可查看脚本日志。
+    $notification.post("拼多多打卡", "", content);
+  } catch (e) {
+    log("通知调用失败，请查看 Loon 控制台。");
   }
 }
 
-function read() {
-  const raw = $persistentStore.read(KEY);
-  if (!raw) return null;
+function readState() {
   try {
-    return JSON.parse(raw);
-  } catch (_) {
+    return JSON.parse($persistentStore.read(key) || "null");
+  } catch (e) {
     return null;
   }
 }
 
-function getArgs() {
-  if (typeof $argument === "undefined" || !$argument) return {};
-  if (typeof $argument === "object") return $argument;
-  const args = Object.create(null);
-  for (const item of String($argument).trim().split("&")) {
-    const i = item.indexOf("=");
-    if (i > 0) args[item.slice(0, i).trim()] = item.slice(i + 1).trim();
-  }
-  return args;
+function captureEnabled() {
+  return String($persistentStore.read("capture") || "")
+    .trim()
+    .toLowerCase() === "true";
 }
 
-function capture(req) {
-  const url = req.url;
-  const api = /^https:\/\/api\.pinduoduo\.com\/api\//i.test(url);
-  const web = /^https:\/\/(?:m\.pinduoduo\.net|mobile\.yangkeduo\.com)\//i.test(url);
-  if (!api && !web) return;
+function updateLogin(request) {
+  if (!captureEnabled()) return;
 
-  const headers = Object.create(null);
-  for (const [name, value] of Object.entries(req.headers || {})) {
-    headers[name.toLowerCase()] = String(value || "");
-  }
+  const url = String(request.url || "");
+  const isApi = /^https:\/\/api\.pinduoduo\.com\/api\//i.test(url);
+  const allowed =
+    isApi ||
+    /^https:\/\/(?:m\.pinduoduo\.net|mobile\.yangkeduo\.com)\//i.test(url);
+
+  if (!allowed) return;
+
+  const headers = request.headers || {};
+  const h = Object.create(null);
+
+  Object.keys(headers).forEach(function (name) {
+    h[String(name).toLowerCase()] = String(headers[name] || "");
+  });
 
   const cookies = Object.create(null);
-  for (const item of (headers.cookie || "").split(";")) {
-    const i = item.indexOf("=");
-    if (i > 0) cookies[item.slice(0, i).trim()] = item.slice(i + 1).trim();
+  (h.cookie || "").split(";").forEach(function (entry) {
+    const i = entry.indexOf("=");
+    if (i > 0) {
+      cookies[entry.slice(0, i).trim()] = entry.slice(i + 1).trim();
+    }
+  });
+
+  const urlUidMatch = url.match(/[?&]pdduid=([1-9]\d*)(?:[&#]|$)/);
+  const rawUid = (urlUidMatch && urlUidMatch[1]) || cookies.pdd_user_id || "";
+  const uid = /^[1-9]\d*$/.test(rawUid) ? rawUid : "";
+
+  const token =
+    String(h.accesstoken || "").trim() ||
+    (!isApi ? String(cookies.PDDAccessToken || "") : "");
+
+  const old = readState() || {};
+  const accountChanged = !!(uid && old.uid && uid !== old.uid);
+  const saved = accountChanged ? {} : Object.assign({}, old);
+
+  if (uid) saved.uid = uid;
+  if (token) saved.token = token;
+
+  if (!isApi && cookies.pdd_user_uin) {
+    saved.uin = cookies.pdd_user_uin;
   }
 
-  const queryUid = (url.match(/[?&]pdduid=([1-9]\d*)(?:[&#]|$)/) || [])[1];
-  const cookieUid = cookies.pdd_user_id;
-  if (queryUid && cookieUid && queryUid !== cookieUid) {
-    log("请求里的两个账号标识不一致，未保存。");
+  if (!isApi && /iPhone|iPad|Android/i.test(h["user-agent"] || "")) {
+    saved.ua = h["user-agent"];
+  }
+
+  if ((h["anti-token"] || "").length >= 20) {
+    saved.anti = h["anti-token"];
+  }
+
+  const referer = h.referer || "";
+  if (
+    referer.indexOf(host + "/") === 0 &&
+    /xbrand_points_landing|tandy_vase/.test(referer)
+  ) {
+    saved.page = referer;
+  }
+
+  if (JSON.stringify(old) === JSON.stringify(saved)) return;
+
+  const ok = $persistentStore.write(JSON.stringify(saved), key);
+  if (!ok) {
+    notify("登录信息保存失败");
     return;
   }
 
-  const uid = queryUid || cookieUid || "";
-  const token = (headers.accesstoken || "").trim() ||
-    (web ? cookies.PDDAccessToken || "" : "");
-  const validUid = /^[1-9]\d*$/.test(uid);
-
-  log("获取规则已触发：" + url.split("/")[2] +
-    "；UID=" + (validUid ? "有" : "无") +
-    "；Token=" + (token ? "有" : "无"));
-
-  // 必须来自同一条请求，不和旧记录拼接。
-  if (!validUid || !token) return;
-
-  const old = read();
-  const same = old?.uid === uid && old?.token === token;
-  const s = { uid, token };
-
-  // 只在同一账号、同一令牌时保留可选字段。
-  if (web && cookies.pdd_user_uin) s.uin = cookies.pdd_user_uin;
-  else if (same && old.uin) s.uin = old.uin;
-
-  if (web && /iPhone|iPad|Android/i.test(headers["user-agent"] || "")) {
-    s.ua = headers["user-agent"];
-  } else if (same && old.ua) {
-    s.ua = old.ua;
+  if (
+    saved.uid &&
+    saved.token &&
+    (!old.uid || !old.token || accountChanged || old.token !== saved.token)
+  ) {
+    notify(
+      old.token ? "登录信息已更新" : "登录信息获取成功",
+      "请将插件输入 capture 改回 false。"
+    );
   }
-
-  if (JSON.stringify(old) === JSON.stringify(s)) {
-    log("本机已保存相同的登录信息。");
-    return;
-  }
-  if (!$persistentStore.write(JSON.stringify(s), KEY)) {
-    notify("登录信息保存失败，请检查 Loon 脚本日志。");
-    return;
-  }
-  if (same) log("登录信息已保存，可关闭 capture。");
-  else notify("登录信息已保存。请关闭 capture，再运行「拼多多-手动打卡」。");
 }
 
-function post(s, action) {
+function post(saved, endpoint) {
+  log(phase + "…");
+
   const headers = {
     "Content-Type": "application/json",
-    Cookie: "PDDAccessToken=" + s.token + "; pdd_user_id=" + s.uid +
-      (s.uin ? "; pdd_user_uin=" + s.uin : ""),
-    Origin: HOST,
-    Referer: PAGE,
+    Cookie:
+      "PDDAccessToken=" +
+      saved.token +
+      "; pdd_user_id=" +
+      saved.uid +
+      (saved.uin ? "; pdd_user_uin=" + saved.uin : ""),
+    Origin: host,
+    Referer: saved.page || defaultPage,
     "p-mode": "1"
   };
-  if (s.ua) headers["User-Agent"] = s.ua;
 
-  const body = action === "index"
-    ? { access_from: "home", isPostRisk: true }
-    : { is_draw: false, isPostRisk: true };
+  if (saved.ua) headers["User-Agent"] = saved.ua;
+  if (saved.anti) headers["anti-token"] = saved.anti;
 
-  return new Promise((resolve, reject) => {
-    $httpClient.post({
-      url: BASE + action + "?pdduid=" + encodeURIComponent(s.uid),
-      headers,
-      body: JSON.stringify(body),
-      timeout: 18,
-      "auto-redirect": false,
-      "auto-cookie": false
-    }, (err, res, raw) => {
-      if (err || !res) return reject("网络请求失败");
-      const status = Number(res.status ?? res.statusCode);
-      log(action + " HTTP " + (Number.isFinite(status) ? status : "未知"));
+  const body =
+    endpoint === "index"
+      ? { access_from: "home" }
+      : { is_draw: false };
 
-      let data;
-      try { data = JSON.parse(raw); } catch (_) {}
-      const code = Number(data?.error_code ?? data?.errorCode ?? 0);
+  body.isPostRisk = true;
 
-      if (status === 401 || [40001, 40003, 43058].includes(code)) {
-        const current = read();
-        if (current?.uid === s.uid && current?.token === s.token) {
-          $persistentStore.write("", KEY);
+  return new Promise(function (resolve, reject) {
+    $httpClient.post(
+      {
+        url:
+          base +
+          endpoint +
+          "?pdduid=" +
+          encodeURIComponent(saved.uid),
+        headers: headers,
+        body: JSON.stringify(body),
+        timeout: 18000,
+        "auto-redirect": false,
+        "auto-cookie": false
+      },
+      function (error, response, raw) {
+        if (error || !response) {
+          reject("网络请求失败");
+          return;
         }
-        return reject("登录已失效。" + HINT);
+
+        let data;
+        try {
+          data = JSON.parse(raw);
+        } catch (e) {
+          data = null;
+        }
+
+        const code = Number(
+          data
+            ? (data.error_code != null
+                ? data.error_code
+                : data.errorCode || 0)
+            : 0
+        );
+
+        if (response.status === 401 || [40001, 40003, 43058].indexOf(code) >= 0) {
+          const current = readState();
+          if (current && current.token === saved.token) {
+            $persistentStore.write(null, key);
+          }
+          reject("登录已失效。请重新开启 capture 获取登录信息。");
+          return;
+        }
+
+        if ([54001, 54002, 54003, 43042, 10018].indexOf(code) >= 0) {
+          reject("请在拼多多内完成验证");
+          return;
+        }
+
+        if (!data && response.status === 200) {
+          reject("未收到有效的 JSON 响应，请在拼多多内确认");
+          return;
+        }
+
+        if (
+          !data ||
+          response.status !== 200 ||
+          data.success === false ||
+          code
+        ) {
+          const message =
+            data && (data.error_msg || data.errorMsg || data.message)
+              ? data.error_msg || data.errorMsg || data.message
+              : "";
+
+          if (/已打卡|已签到/.test(message)) {
+            reject("今日已打卡");
+            return;
+          }
+
+          reject("请求失败，请在拼多多内查看；错误码 " + (code || response.status));
+          return;
+        }
+
+        resolve(data.result || data.data || {});
       }
-      if ([54001, 54002, 54003, 43042, 10018].includes(code)) {
-        return reject("服务端要求验证，请在拼多多 App 内操作。");
-      }
-      if (!data || status !== 200 || data.success === false || code) {
-        const message = data?.error_msg || data?.errorMsg || data?.message || "";
-        if (/已打卡|已签到/.test(message)) return reject("今日已打卡");
-        return reject("接口未返回成功，错误码 " + (code || status || "未知"));
-      }
-      resolve(data.result || data.data || {});
-    });
+    );
   });
 }
 
-function state(data) {
-  const sign = data.signIn || data.sign_in || {};
-  const items = sign.sevenSignItemList || sign.seven_sign_item_list;
-  const list = Array.isArray(items) ? items : [];
-  const today = list.find(x => x?.todayItem || x?.today_item) ||
-    list.find(x => x && [0, 3].includes(Number(x.status)));
+function getStatus(result) {
+  const sign = result.signIn || result.sign_in || {};
+  const list = sign.sevenSignItemList || sign.seven_sign_item_list || [];
 
-  if (today?.isDraw || today?.is_draw) return "抽奖日，已跳过";
-  const flag = Number(today
-    ? (today.status ?? -1)
-    : (sign.signBtnStatus ?? sign.sign_btn_status ?? -1));
+  let today = null;
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].todayItem || list[i].today_item) {
+      today = list[i];
+      break;
+    }
+  }
 
-  if (flag === 0) return "可打卡";
-  if (today ? [1, 3].includes(flag) : flag > 0) return "今日已打卡";
-  return "暂未确认打卡状态，未自动提交";
+  if (!today) {
+    for (let j = 0; j < list.length; j++) {
+      if ([0, 3].indexOf(Number(list[j].status)) >= 0) {
+        today = list[j];
+        break;
+      }
+    }
+  }
+
+  if (today && (today.isDraw || today.is_draw)) {
+    return "抽奖日，已跳过";
+  }
+
+  const value = Number(
+    today
+      ? (today.status != null ? today.status : -1)
+      : (sign.signBtnStatus != null
+          ? sign.signBtnStatus
+          : sign.sign_btn_status != null
+            ? sign.sign_btn_status
+            : -1)
+  );
+
+  if (value === 0) return "可打卡";
+  if (today ? [1, 3].indexOf(value) >= 0 : value > 0) {
+    return "今日已打卡";
+  }
+
+  return "暂未确认打卡状态";
 }
 
-async function main() {
-  const args = getArgs();
-  const req = typeof $request !== "undefined" ? $request : null;
+function makeSummary(result) {
+  const sign = result.signIn || result.sign_in || {};
+  const pointValue =
+    result.point != null ? result.point : result.userPoint;
+  const daysValue =
+    sign.signInStatus != null ? sign.signInStatus : sign.sign_in_status;
 
-  if (req && typeof req.url === "string") {
-    if (args.mode !== "capture") {
-      log("请求规则已触发，但未收到 mode=capture；未读取请求头。");
-      return;
-    }
-    if (/^(true|1)$/i.test(String(args.capture).trim())) capture(req);
+  const point = /^\d{1,12}$/.test(String(pointValue))
+    ? "积分 " + Number(pointValue)
+    : "";
+
+  const days = /^\d{1,12}$/.test(String(daysValue))
+    ? "连续打卡 " + Number(daysValue) + " 天"
+    : "";
+
+  return [point, days].filter(Boolean).join("\n");
+}
+
+async function runCheckin() {
+  const saved = readState();
+
+  if (!saved || !saved.uid || !saved.token) {
+    notify(
+      "登录信息不完整，未发起打卡请求",
+      "请将插件输入 capture 设为 true，打开拼多多百亿补贴会员打卡页；获取成功后改回 false。"
+    );
     return;
   }
 
-  if (args.mode !== "checkin") {
-    log("未收到 mode=checkin；未发起网络请求。");
+  phase = "查询打卡状态";
+  const first = await post(saved, "index");
+  const status = getStatus(first);
+
+  if (status !== "可打卡") {
+    notify(status, makeSummary(first));
     return;
   }
 
-  const s = read();
-  if (!s?.uid || !s?.token) {
-    notify("本机登录信息不完整，未发起打卡请求。" + HINT);
+  const latest = readState();
+  if (
+    !latest ||
+    latest.uid !== saved.uid ||
+    latest.token !== saved.token
+  ) {
+    notify("账号登录信息已变化，已停止打卡");
     return;
   }
 
-  let phase = "查询打卡状态";
+  phase = "提交打卡";
+  await post(saved, "manual_sign");
+
+  phase = "复查打卡状态";
+  await new Promise(function (resolve) {
+    setTimeout(resolve, 1000);
+  });
+
+  const last = await post(saved, "index");
+  if (getStatus(last) !== "今日已打卡") {
+    notify("已提交，请在拼多多内确认");
+    return;
+  }
+
+  notify("打卡成功", makeSummary(last));
+}
+
+// Loon 的 HTTP 请求脚本需要调用 $done({}) 才会放行原请求。
+const isRequestScript =
+  typeof $request !== "undefined" &&
+  $request &&
+  typeof $request.url === "string";
+
+if (isRequestScript) {
   try {
-    const first = await post(s, "index");
-    const currentState = state(first);
-    if (currentState !== "可打卡") return notify(currentState);
-
-    const current = read();
-    if (current?.uid !== s.uid || current?.token !== s.token) {
-      return notify("本机登录信息已变更，已停止打卡。");
-    }
-
-    phase = "提交打卡";
-    await post(s, "manual_sign");
-
-    phase = "复查打卡状态";
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    const last = await post(s, "index");
-    notify(state(last) === "今日已打卡" ? "打卡成功" : "已提交，请在 App 内确认。");
-  } catch (error) {
-    const reason = typeof error === "string" ? error : "脚本执行异常";
-    notify(phase + " · " + reason +
-      (phase === "复查打卡状态" ? "。打卡请求已提交，请在 App 内确认。" : ""));
+    updateLogin($request);
+  } catch (e) {
+    log("获取登录信息时发生异常，本次请求继续放行。");
   }
+  $done({});
+} else {
+  runCheckin()
+    .catch(function (error) {
+      const reason =
+        typeof error === "string" ? error : "脚本执行异常";
+      const extra =
+        phase === "复查打卡状态"
+          ? "打卡请求已提交，请在拼多多内确认。"
+          : "";
+      notify(phase + "失败：" + reason, extra);
+    })
+    .finally(function () {
+      $done();
+    });
 }
-
-main().catch(() => log("脚本执行异常，未输出请求内容。"))
-  .finally(() => $done());
