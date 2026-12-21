@@ -1,6 +1,6 @@
 #!name = Telegram
 #!desc = Telegram外部链接跳转，可选目标客户端为Telegram、Swiftgram、Nagram、Turrit、iMe、Nicegram、Lingogram，默认选择Telegram跳转至官方客户端。
-#!author = sooyaaabo[https://github.com/sooyaaabo],MoonMan(收集)
+#!author = sooyaaabo[https://github.com/sooyaaabo] MoonMan(收集)
 #!loon_version = 3.5.3(1014)
 #!icon = https://raw.githubusercontent.com/sooyaaabo/IconLibrary/main/App/Telegram-01.png
 #!date = 2026-12-21 20:00
